@@ -1,0 +1,564 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+% The preceding line is only needed to identify funding in the first footnote. If that is unneeded, please comment it out.
+%Template version as of 6/27/2024
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\lstdefinelanguage{Solidity}{
+  keywords={pragma,contract,struct,mapping,event,error,function,external,view,returns,private,storage,emit,revert,if,return},
+  keywordstyle=\bfseries,
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+}
+\lstset{
+  basicstyle=\footnotesize\ttfamily,
+  columns=fullflexible,
+  breaklines=true,
+  frame=single,
+  captionpos=b,
+  numbers=left,
+  numberstyle=\tiny,
+  xleftmargin=2em,
+  framexleftmargin=1.5em
+}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+
+\title{Tamper-Evident PDF Signing via On-Chain Hash Commitments and Embedded Watermarking}
+
+\author{\IEEEauthorblockN{1\textsuperscript{st} Panche Ribarski}
+\IEEEauthorblockA{\textit{Faculty of Computer Science and Engineering} \\
+Skopje, Macedonia \\
+panche.ribarski@finki.ukim.mk}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Angel Avramovski}
+\IEEEauthorblockA{\textit{Faculty of Computer Science and Engineering} \\
+Skopje, Macedonia \\
+angel.avramovski@students.finki.ukim.mk}
+}
+
+\maketitle
+
+\begin{abstract}
+This paper presents a lightweight document notarization system that anchors cryptographic hashes of user files on a public blockchain and returns a watermarked PDF containing verifiable provenance metadata. The system is implemented as an Ethereum-compatible decentralized application (dApp) where the user connects a browser wallet, uploads a document, computes a fixed-length hash locally, and submits a transaction to a smart contract that registers the hash along with the signer address and a timestamp. After transaction finalization, the web client watermarks the PDF with the document hash and on-chain references (e.g., transaction hash and block number) for offline sharing as a receipt artifact. In the current prototype, cryptographic verification is performed against the original uploaded PDF bytes; the signed/watermarked PDF is treated as a convenience receipt rather than the hashed object itself. A complementary verification interface supports search-by-hash or verification from the original document bytes and returns the recorded signer and registration time from the chain. We describe the architecture, smart contract design, client workflow, and key security and usability considerations (e.g., front-running risks, timestamp semantics, and privacy boundaries). The solution emphasizes minimal on-chain storage and a browser-only processing model, avoiding server-side custody of sensitive documents while enabling independent verification.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Blockchain notarization, Ethereum, smart contracts, document integrity, proof of existence, PDF watermarking, MetaMask, web3.
+\end{IEEEkeywords}
+
+% ======================================================================
+\section{Introduction}
+Digitally native documents are frequently exchanged as PDF files in academic, governmental, and commercial workflows. In practice, disputes often arise around \emph{existence} (did a document exist at a given time?), \emph{integrity} (has it been altered?), and \emph{attribution} (who attested to it?). Conventional approaches rely on trusted third parties (e.g., centralized timestamping or notary services), which introduce cost, operational dependencies, and single points of failure.
+
+Public blockchains provide an append-only ledger maintained by decentralized consensus, making them attractive as globally verifiable timestamp anchors \cite{Nakamoto2008,Buterin2014}. A common pattern is to store only a \emph{hash} of a document on-chain rather than the document itself. Hash anchoring can provide proof that \emph{some} data existed before a certain block was mined, without disclosing the data contents.
+
+This work describes an end-to-end system that:
+\begin{itemize}
+  \item computes a document hash \emph{client-side} (in-browser),
+  \item submits a transaction that registers that hash in a minimal smart contract,
+  \item waits for confirmation, and
+  \item returns a watermarked PDF embedding receipt information.
+\end{itemize}
+A verification flow supports search by hash or verification from the original document bytes, and retrieves signer and timestamp from the blockchain state.
+
+\subsection{Contributions}
+The paper contributes:
+\begin{enumerate}
+  \item A lightweight Ethereum smart contract for one-time hash registration with explicit event logging.
+  \item A browser-first workflow that avoids server-side document custody and integrates wallet-based identity.
+  \item A practical method to link offline documents (watermarked PDFs) to online blockchain attestations.
+  \item A discussion of limitations and security tradeoffs relevant to real deployments (e.g., front-running, timestamp semantics, and legal interpretation).
+\end{enumerate}
+
+% ======================================================================
+\section{Past Work and Related Systems}
+
+Blockchain has been widely used as a tamper-evident registry for data integrity, provenance, and auditability. Beyond early ``hash anchoring'' patterns (e.g., timestamping), many recent systems emphasize end-to-end verification workflows and deployment realities: wallet-based identity, credential schemas, issuer governance, usability, and operational cost.
+
+\subsection{Ethereum-Based Document and Credential Verification}
+
+In the verifiable credentials (VC) space, Linn \emph{et al.} propose an end-to-end workflow for blockchain-enabled verifiable credentials and skill endorsements, emphasizing stakeholder roles and verification flow design \cite{Linn2025VC}. In a similar educational context, Kawsar \emph{et al.} discuss blockchain-supported academic credential integrity and verification \cite{Kawsar2025Academic}. Khawaja \emph{et al.} survey blockchain-assisted identity management and summarize privacy and interoperability considerations that affect real-world deployments \cite{Khawaja2024Identity}.
+
+Several works target document verification more directly. Duhan \emph{et al.} present a web-based blockchain-backed document verification service \cite{Duhan2023DigiCert}, while Nagarajan \emph{et al.} describe an education document repository model designed to support integrity checking and traceability \cite{Nagarajan2023EDR}. Contract-oriented efforts such as SmartCert aim to streamline certificate verification and reduce overhead \cite{Bharadhwaj2024SmartCert}. At the systems level, Mohamed \emph{et al.} discuss practical design considerations for credential verification systems, including integration and deployment challenges \cite{Mohamed2025Credential}. Blockcerts is a widely referenced open standard for issuing and verifying blockchain-anchored certificates \cite{Blockcerts2022}.
+
+From a security perspective, Dalvi \emph{et al.} provide a structured view of common blockchain attack surfaces and mitigation patterns, which is directly applicable to a public integrity registry (e.g., replay, front-running, and phishing-induced key compromise) \cite{Dalvi2025BlockchainAttacks}. Nku \emph{et al.} discuss on-chain digital signature binding for documents and highlight the distinction between integrity anchoring and regulated electronic signature semantics \cite{Nku2024OnChain}.
+
+\begin{table*}[t]
+\caption{Representative prior work on blockchain-based document/credential verification on Ethereum and the design takeaways relevant to this paper.}
+\label{tab:relatedwork}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}l l X X@{}}
+\toprule
+Ref. & Domain & Main idea & Takeaway for this work \\
+\midrule
+\cite{Linn2025VC} & VCs/endorsements & End-to-end credential and endorsement workflows with on-chain anchoring. & Make verification UX end-to-end and specify stakeholder roles explicitly. \\
+\cite{Kawsar2025Academic} & Academic records & Blockchain-backed academic credential integrity. & Keep the on-chain object minimal; treat governance and UX as first-class. \\
+\cite{Khawaja2024Identity} & Identity survey & Trade-offs in blockchain-assisted identity management. & Separate authentication/identity from integrity proofs when possible. \\
+\cite{Duhan2023DigiCert} & Doc verification & Web-facing document verification with blockchain anchoring. & Document the trust boundary between browser UI and blockchain state. \\
+\cite{Nagarajan2023EDR} & Repository & Repository model emphasizing integrity and verification flow. & Define ``what is hashed'' and what evidence verifiers should check. \\
+\cite{Dalvi2025BlockchainAttacks} & Security survey & Catalog of blockchain attack vectors and mitigations. & Include front-running/replay/phishing in the threat model. \\
+\cite{Bharadhwaj2024SmartCert} & Contract design & Streamlined certificate verification contracts. & Prefer minimal storage and event-driven proofs to reduce gas. \\
+\cite{Mohamed2025Credential} & System design & Integration and operational concerns for credential verification. & Consider RPC reliability, chain selection, and UX fallbacks. \\
+\cite{Blockcerts2022} & Standard & Standardized blockchain-anchored credential issuance/verification. & Align the verification story with established ``receipt + proof'' patterns. \\
+\cite{Nku2024OnChain} & Digital signatures & On-chain signature binding for documents. & Clarify that hash anchoring is not a regulated e-signature; discuss extensions. \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Positioning of Our Approach}
+
+Most VC-oriented systems manage claims about subjects (students, employees, organizations) and typically require issuer infrastructure and schemas. Our work is intentionally minimal and file-centric: a document digest anchored on-chain, plus a human-readable receipt embedded into the PDF as a watermark. This ``hash registry + embedded receipt'' design targets practical adoption (one contract, one transaction per registration) and focuses on a user-facing workflow that can be used without specialized issuer integration.
+
+At the same time, the literature motivates explicit requirements we incorporate: (i) a clear threat model and trust boundary between browser-based UI and on-chain state \cite{Dalvi2025BlockchainAttacks}; (ii) explicit semantics for the hashed artifact and for the evidence embedded in the delivered file \cite{Nagarajan2023EDR}; and (iii) transparency about guarantees (tamper evidence and timestamping) versus non-goals (confidentiality and legally binding signatures) \cite{Nku2024OnChain}.
+\section{Problem Statement}
+The target scenario is a web application where a user wants a verifiable, tamper-evident attestation that a specific digital document existed by (or before) a certain time and that a given blockchain address asserted it.
+
+\subsection{Requirements}
+\begin{itemize}
+  \item \textbf{R1: Integrity and existence.} A verifier should detect any change to the original document bytes.
+  \item \textbf{R2: Minimal disclosure.} The document content should not be uploaded to a server or blockchain.
+  \item \textbf{R3: User-controlled identity.} The user should attest using a wallet-controlled address.
+  \item \textbf{R4: Independent verification.} Third parties should verify without contacting the original issuer.
+  \item \textbf{R5: Usability.} The system should produce an artifact (watermarked PDF) that remains verifiable when shared offline.
+\end{itemize}
+
+\subsection{Threat and Limitations Model}
+The system is designed to prove existence and integrity of a document \emph{with respect to a hash}, and to record which account submitted a transaction. It does \emph{not} by itself:
+\begin{itemize}
+  \item prove legal identity behind a wallet address,
+  \item prevent a party from registering a hash they learned from others (front-running or copying),
+  \item guarantee an authoritative wall-clock time beyond blockchain timestamp semantics.
+\end{itemize}
+These limitations are addressed in Section~\ref{sec:security}.
+
+% ======================================================================
+\section{System Overview and Architecture}
+\subsection{Components}
+The proposed system consists of:
+\begin{enumerate}
+  \item \textbf{Web Client (React)}: Handles file upload, hashing, transaction orchestration, and PDF watermarking.
+  \item \textbf{Wallet Access Layer (RainbowKit + wagmi)}: Provides wallet connection UX and signer access across multiple wallets (e.g., MetaMask, Coinbase Wallet, WalletConnect-compatible wallets, and Safe), then signs/sends transactions through standard provider interfaces (e.g., EIP-1193/injected providers) \cite{MetaMaskProvider,EIP1193}.
+  \item \textbf{Smart Contract (Ethereum)}: Stores document hash $\rightarrow$ (signer, timestamp) mapping and emits events.
+  \item \textbf{Optional Indexing Layer (Future)}: For large-scale deployments, an indexer can accelerate search and analytics by consuming events (not required for correctness).
+\end{enumerate}
+
+\subsection{End-to-End Flow}
+Fig.~\ref{fig:architecture} outlines the workflow.
+\begin{enumerate}
+  \item User connects wallet; client obtains active address.
+  \item User uploads a PDF; client computes $h=\mathrm{Hash}(\text{bytes})$ locally.
+  \item Client submits transaction calling \texttt{signDocument(h)}.
+  \item After confirmation, client extracts receipt (tx hash, block info) and queries contract state for (signer, timestamp).
+  \item Client watermarks the PDF with $h$ and chain reference; user downloads the resulting PDF.
+  \item Verifier recomputes $h$ from the PDF bytes and queries \texttt{getDocument(h)} to confirm existence, signer, and time.
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize,
+  >=Latex,
+  box/.style={draw, rounded corners, align=left, text width=3.2cm, inner sep=2.5mm},
+  ext/.style={draw, dashed, rounded corners, align=left, text width=3.0cm, inner sep=2mm},
+  flow/.style={->, thick},
+  note/.style={font=\scriptsize\itshape, align=center}
+]
+\node[box, fill=blue!7] (client) {Web Client (React)\\
+\textbullet~Hash original PDF bytes $h$\\
+\textbullet~Call \texttt{signDocument(h)}\\
+\textbullet~Read tx receipt + state\\
+\textbullet~Create text watermark receipt};
+
+\node[box, fill=green!10, right=8mm of client, text width=2.8cm] (wallet) {Browser Wallet\\
+(MetaMask)\\
+\textbullet~Account selection\\
+\textbullet~Transaction signing};
+
+\node[box, fill=orange!13, below=10mm of wallet, xshift=6mm, text width=3.7cm] (contract) {DocumentSigning (Ethereum)\\
+\textbullet~Stores $h \mapsto$ (signer, timestamp)\\
+\textbullet~Emits \texttt{DocumentSigned}};
+
+\node[ext, fill=gray!10, above=8mm of client, text width=2.9cm] (userdoc) {User + Original PDF};
+
+\node[ext, fill=gray!10, below=11mm of client, text width=3.2cm] (receipt) {Signed PDF receipt\\
+Contains $h$, tx hash, block number,\\
+and optional chain context};
+
+\node[ext, fill=gray!10, right=8mm of contract, text width=3.2cm] (verifier) {Verifier\\
+\textbullet~Upload original PDF or enter hash\\
+\textbullet~Query \texttt{getDocument(h)}};
+
+\draw[flow] (userdoc) -- node[left]{upload} (client);
+\draw[flow] (userdoc.east) .. controls +(1.0,0) and +(0,1.0) .. node[above]{connect} (wallet.north);
+\draw[flow] (client) -- node[above]{tx request} (wallet);
+\draw[flow] (wallet) -- node[right]{signed tx} (contract);
+\draw[flow] (contract.west) .. controls +(-1.1,0.4) and +(1.0,-0.6) .. node[below]{receipt + state} (client.south east);
+\draw[flow] (client) -- node[left]{download} (receipt);
+\draw[flow, dashed] (receipt.east) .. controls +(0.9,0.1) and +(-1.1,-0.8) .. node[below]{share as receipt} (verifier.south west);
+\draw[flow] (verifier.west) -- node[above]{RPC read} (contract.east);
+
+\node[note, below=1mm of verifier.south] {Verification target: original pre-watermark PDF bytes.};
+\end{tikzpicture}%
+}
+\caption{Implemented dApp flow: client-side hashing of original PDF bytes, wallet-mediated transaction signing, on-chain hash registration, and a watermarked PDF used as a receipt that points to on-chain verification data.}
+\label{fig:architecture}
+\end{figure}
+
+% ======================================================================
+\section{Smart Contract Design}
+\label{sec:contract}
+The Solidity contract is intentionally minimal: it stores a mapping from a 32-byte hash to a struct containing signer and timestamp. The contract also emits an indexed event for off-chain consumption.
+
+\subsection{State Model}
+Let $\mathcal{H}$ denote the set of 256-bit hash outputs (modeled as bytes32). The contract maintains:
+\[
+  \texttt{documents}: \mathcal{H} \to (\texttt{signer}, \texttt{timestamp})
+\]
+A timestamp of 0 is reserved to indicate that the hash is not registered.
+
+\subsection{Core Operations}
+\begin{itemize}
+  \item \textbf{Register:} \texttt{signDocument(docHash)} stores \texttt{msg.sender} and \texttt{block.timestamp}, and emits \texttt{DocumentSigned}.
+  \item \textbf{Existence:} \texttt{exists(docHash)} returns whether a record is present.
+  \item \textbf{Read:} \texttt{getDocument(docHash)} returns signer and timestamp and reverts if missing.
+\end{itemize}
+
+\subsection{Implementation Notes}
+Two design decisions are worth noting:
+\begin{itemize}
+  \item \textbf{No overwrite.} The contract prevents re-registering an existing hash. This avoids ambiguity in provenance when multiple claims exist.
+  \item \textbf{Custom errors.} Solidity custom errors reduce deployment and revert overhead compared to revert strings \cite{SolidityCustomErrors}.
+\end{itemize}
+
+\subsection{Contract Listing}
+Listing~\ref{lst:contract} shows the contract used in the system.
+
+\begin{lstlisting}[language=Solidity,caption={Minimal document hash registration contract (DocumentSigning).},label={lst:contract}]
+pragma solidity ^0.8.20;
+
+contract DocumentSigning {
+    struct Document {
+        address signer;
+        uint256 timestamp; // 0 means "not registered"
+    }
+
+    mapping(bytes32 => Document) private documents;
+
+    event DocumentSigned(bytes32 indexed docHash,
+                         address indexed signer,
+                         uint256 timestamp);
+
+    error EmptyHash();
+    error AlreadySigned(bytes32 docHash);
+    error NotFound(bytes32 docHash);
+
+    function signDocument(bytes32 docHash) external {
+        if (docHash == bytes32(0)) revert EmptyHash();
+        if (documents[docHash].timestamp != 0) revert AlreadySigned(docHash);
+
+        documents[docHash] = Document({
+            signer: msg.sender,
+            timestamp: block.timestamp
+        });
+
+        emit DocumentSigned(docHash, msg.sender, block.timestamp);
+    }
+
+    function exists(bytes32 docHash) external view returns (bool) {
+        return documents[docHash].timestamp != 0;
+    }
+
+    function getDocument(bytes32 docHash)
+        external view returns (address signer, uint256 timestamp)
+    {
+        Document storage doc = documents[docHash];
+        if (doc.timestamp == 0) revert NotFound(docHash);
+        return (doc.signer, doc.timestamp);
+    }
+}
+\end{lstlisting}
+
+% ======================================================================
+\section{Client-Side Workflow and Watermarking}
+\subsection{Hashing Strategy}
+
+We compute a cryptographic digest over the \emph{exact} uploaded PDF bytes. The implementation may use SHA-256 or Keccak-256; Keccak-256 is convenient because it matches the native hash primitive used by the EVM. The resulting digest $h$ is the sole identifier stored on-chain.
+
+\textbf{What is being hashed?} PDF files are structurally flexible: the same visual rendering can correspond to many byte-level encodings (metadata ordering, object streams, incremental updates, compression). Consequently, a strict ``hash-the-bytes'' approach provides strong tamper evidence for an exact file but is sensitive to benign re-serialization. This paper therefore makes the hashed artifact explicit: \emph{the exact bytes of the user-uploaded PDF}.
+
+\textbf{Receipt embedding and circularity.} The system returns a \emph{watermarked} PDF that embeds a human-readable receipt containing $h$ and on-chain reference information. Since adding a watermark changes the file bytes, the receipt is interpreted as an \emph{evidence carrier} rather than the hashed object itself: verification is performed by recomputing $h$ on the original document bytes and checking membership in the on-chain registry.
+
+In the current implementation, this means practical verification targets the original (pre-watermark) PDF, while the watermarked output is a portable receipt that carries lookup information. Supporting single-file verification (where the distributed PDF can be verified without access to the original pre-watermark bytes) is a natural extension. Two practical directions are: (i) define a canonicalization procedure for PDFs (hash the canonical form), or (ii) use PDF incremental updates and byte-range hashing to append a receipt without changing the hashed byte ranges (similar to how PDF signatures cover selected byte ranges). We discuss these directions as future work in Section~\ref{sec:discussion}.
+\subsection{Wallet Connection and Transaction Submission}
+The frontend uses RainbowKit with wagmi connectors to handle wallet connection and account selection across supported wallets. Contract calls are issued via wagmi hooks against the configured ABI/address, invoking \texttt{signDocument(h)} from the connected account and tracking confirmation through transaction-receipt polling. The signer is the wallet account that authorizes the transaction via its EIP-1193 provider interface \cite{MetaMaskProvider,EIP1193}.
+
+\subsection{Confirmation and Receipt}
+After submission, the client waits for transaction confirmation and extracts transaction receipt data. The transaction hash and block number are embedded in the watermark to provide a direct linkage from the PDF to the chain record. Additional references such as chain identifier and contract address are straightforward to include by extending the watermark payload fields.
+
+\subsection{PDF Watermarking}
+\label{sec:watermark}
+Once the on-chain record exists, the client watermarks the PDF. Two practical forms are common:
+\begin{enumerate}
+  \item \textbf{Visible stamp:} A footer/header text containing $\{h,\text{txHash},\text{blockNumber}\}$ and optionally signer, chain identifier, and contract address.
+  \item \textbf{Embedded metadata:} PDF metadata fields or annotations (per ISO 32000-2) storing the same values for machine parsing \cite{ISO32000,PDFAssociationCheatSheet}.
+\end{enumerate}
+
+The watermark does not need to be cryptographically hidden; its main purpose is to bind the shared artifact to a verifiable lookup key (the hash). Robust watermarking against adversarial removal is a separate problem space \cite{WatermarkingSurvey} and can be considered future work if the threat model requires it.
+
+% ======================================================================
+\section{Verification and Search Workflows}
+Verification consists of:
+\begin{enumerate}
+  \item Obtain the candidate document (PDF).
+  \item Recompute hash $h$ from the \emph{original pre-watermark} document bytes.
+  \item Query the contract: \texttt{getDocument(h)}.
+  \item Check: returned \texttt{timestamp} is non-zero and signer matches the expected attestor.
+\end{enumerate}
+
+In the current frontend prototype, users can verify via two paths: (i) direct search by a raw hash string, or (ii) upload of the original PDF so the client recomputes $h$ locally and performs the lookup. Parsing a signed/watermarked PDF automatically to extract hash and transaction references is a straightforward future UX improvement. A further UX step is exposing the same read-only verification flow without requiring wallet connection.
+
+% ======================================================================
+\section{Security, Privacy, and Limitations}\label{sec:security}
+
+Our system provides \emph{tamper evidence} and an immutable registration timestamp by anchoring a document hash on a public blockchain. It does not provide confidentiality (documents are never placed on-chain) and it does not, by itself, provide regulated electronic signature semantics.
+
+\subsection{Threat Model}
+
+We consider an attacker who can (i) obtain or tamper with the PDF distributed off-chain, (ii) interact with the public blockchain network (submit transactions, observe pending transactions), and (iii) attempt to mislead users through a malicious or compromised web front-end. We assume standard cryptographic hardness for the hash function and that the underlying chain provides eventual finality.
+
+\subsection{Integrity Guarantees}
+
+If an honest user registers $h=\mathsf{Hash}(\text{PDF bytes})$ on-chain, then any later modification to those bytes (bit-level tampering, editing, recompression) changes the digest with overwhelming probability. Verification reduces to recomputing $h$ and checking whether it exists in the registry at or before a target time.
+
+\subsection{Blockchain-Specific Attacks}
+
+Because the registry is public, attackers may attempt replay-style behaviors or front-running. Front-running cannot ``steal'' a hash entry if the contract prevents overwriting and records the first-seen timestamp, which is a recommended pattern for public registries and aligns with common blockchain attack analyses \cite{Dalvi2025BlockchainAttacks}. Replay across chains is mitigated by presenting network context and by embedding chain-specific references (e.g., chain identifier and contract address) in the receipt; this is straightforward to implement as additional watermark fields.
+
+\subsection{Key Compromise and Phishing}
+
+A practical risk is wallet compromise or phishing, which can result in unauthorized registrations under a victim address. This risk is shared by all browser-wallet systems; mitigations include hardware wallets, transaction simulation prompts, and clear UX to prevent signing unexpected payloads \cite{Dalvi2025BlockchainAttacks}.
+
+\subsection{Privacy Considerations}
+
+Only the document digest is stored on-chain. While the digest reveals no plaintext content, it is a stable identifier: if an adversary can guess candidate documents, they can hash them and test membership in the registry. This is an inherent limitation of public integrity registries and motivates optional client-side salting/commitment approaches for high-sensitivity use cases.
+
+\subsection{Limitations of PDF Watermark Receipts}
+
+The embedded receipt improves usability (the verifier can read $h$ and chain references directly from the file) but it is not a cryptographic signature over the PDF content. A malicious party could edit the watermark text without changing the original hash entry. Therefore, verifiers should always recompute $h$ from the original pre-watermark document bytes and use the signed/watermarked PDF as a convenience receipt that points to the expected on-chain record.
+
+\subsection{Web Front-End Integrity}
+
+As emphasized by end-to-end credential systems \cite{Linn2025VC}, the browser UI is part of the trust boundary. A compromised site could exfiltrate documents, present misleading chain/network information, or trick users into signing unrelated transactions. Practical mitigations include HTTPS, strict Content Security Policy, subresource integrity for static assets, reproducible builds, and publishing the deployed front-end artifact hash for public auditing.
+\section{Cost and Performance Considerations}
+
+The operational cost of our protocol is dominated by the on-chain registration transaction. Since we store a fixed-size digest ($32$ bytes) plus minimal metadata, the gas cost scales as $\mathcal{O}(1)$ with respect to the document size; large documents affect only the \emph{client-side} hashing time.
+
+\subsection{Gas Drivers}
+
+The main contributors to gas are (i) storage writes (e.g., mapping updates), (ii) event emission, and (iii) access checks. Prior contract-centric systems highlight that minimizing storage and favoring events can reduce gas for verification-oriented workloads \cite{Bharadhwaj2024SmartCert}. Our contract design therefore treats the registry as append-only and avoids overwriting existing records. For reproducibility, gas should be reported using fixed compiler settings, a fixed network, and a defined calldata payload size.
+
+
+\subsection{Measured Gas Consumption and Fee Estimates}
+
+We instrumented our reference implementation and measured a deployment cost of \textbf{177{,}093} gas for the smart contract and \textbf{68{,}119} gas for a single call to the document signing function (\texttt{signDocument}). 
+For an EIP-1559 transaction, the fee paid by the sender can be approximated as
+\begin{equation}
+\mathrm{fee}_{\mathrm{ETH}} \approx \mathrm{gasUsed}\cdot(\mathrm{baseFee}+\mathrm{priorityFee})\cdot 10^{-9},
+\end{equation}
+
+To express the expense in fiat currency, we additionally convert using an indicative exchange rate of $P_{\mathrm{ETH}\rightarrow\mathrm{USD}}\approx 2000$ USD/ETH (the exact rate varies over time):
+\begin{equation}
+\mathrm{fee}_{\mathrm{USD}} \approx \mathrm{fee}_{\mathrm{ETH}}\cdot P_{\mathrm{ETH}\rightarrow\mathrm{USD}}.
+\end{equation}
+
+where the gas price terms are in gwei; multiplication by the ETH/USD spot rate yields a USD estimate.
+Tables~\ref{tab:gas_costs_eth} and~\ref{tab:gas_costs_usd} report indicative costs using (i) a real-time average gas price of \textbf{0.107 gwei} and ETH price of \textbf{\$1{,}946.76} from Etherscan (Feb.~16,~2026), and (ii) the \emph{daily} average gas price of \textbf{0.6403 gwei} for Feb.~15,~2026. \cite{EtherscanGasTracker,YChartsGasPrice}
+
+\begin{table}[t]
+\caption{Gas consumption and indicative fees in ETH on Ethereum mainnet (fees depend on network conditions).}
+\label{tab:gas_costs_eth}
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Action & Gas used & Fee @0.107 gwei & Fee @0.6403 gwei \\
+\midrule
+Deployment & 177{,}093 & $1.89\times10^{-5}$ ETH & $1.13\times10^{-4}$ ETH \\
+Signing & 68{,}119 & $7.29\times10^{-6}$ ETH & $4.36\times10^{-5}$ ETH \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Indicative fees in USD for the same gas usage and gas-price points (\$ values use 1 ETH $\approx$ \$2000).}
+\label{tab:gas_costs_usd}
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Action & Gas used & Fee @0.107 gwei & Fee @0.6403 gwei \\
+\midrule
+Deployment & 177{,}093 & \$0.038 & \$0.227 \\
+Signing & 68{,}119 & \$0.015 & \$0.087 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Deployment is a one-time cost borne by the contract owner, while signing costs scale linearly with the number of documents signed. In practice, fees vary with congestion, priority fee selection, and the underlying network (e.g., L2s), so we report both instantaneous and daily-average reference points for transparency.
+
+\subsection{Latency}
+
+End-to-end user-perceived latency includes (a) hashing time in the browser, (b) wallet confirmation time, and (c) blockchain confirmation time. In many deployments, the confirmation step dominates, motivating UX patterns such as pending receipts and asynchronous confirmation notifications \cite{Linn2025VC}. Our prototype follows this pattern by returning immediate UI feedback and embedding the on-chain reference once the transaction is finalized.
+
+\subsection{Scalability and Deployment}
+
+Our approach keeps heavy computation client-side (hashing) and uses standard wallet providers for transaction signing. For constrained environments, prior work emphasizes lightweight client logic and reliance on public RPC endpoints \cite{Nku2024OnChain}. In high-throughput scenarios, layer-2 deployments or batched commitments (e.g., Merkle-root anchoring) are natural extensions, but they are outside the scope of the present prototype.
+
+
+\section{Discussion}\label{sec:discussion}
+The proposed design deliberately separates responsibilities:
+\begin{itemize}
+  \item \textbf{Blockchain:} Provides a globally verifiable, append-only registry for a fixed-length fingerprint.
+  \item \textbf{Client:} Performs compute-heavy tasks (hashing, PDF processing) and produces a shareable artifact.
+\end{itemize}
+
+This division improves privacy (no file upload) and reduces operational burden (no server-side file custody). It also aligns with the principle of minimal on-chain state: the chain stores only what must be immutable and independently verifiable.
+
+However, the simplicity comes with tradeoffs:
+\begin{itemize}
+  \item Without commit--reveal or signatures, adversarial front-running remains a plausible attack.
+  \item The approach proves existence and integrity, but legal significance depends on jurisdiction and identity binding beyond wallet addresses.
+  \item Long-term verification requires access to the chain (or archival proofs) and stable hash computation procedures.
+\end{itemize}
+
+% ======================================================================
+\section{Conclusion and Future Work}
+We presented a lightweight blockchain-based document notarization system that anchors document hashes on-chain and returns a watermarked PDF linking the offline artifact to an on-chain verification record. The smart contract is intentionally minimal---a mapping from \texttt{bytes32} to (signer, timestamp) plus an event log---while the client performs hashing, transaction orchestration via a browser wallet, and PDF watermarking.
+The full source for the smart contract project, frontend, and this paper is available in the public repository \cite{DocumentSignerRepo}.
+
+Future work will focus on (i) front-running resistant registration via commit--reveal or signature-based schemes, (ii) optional event indexing for scalable query and analytics, (iii) richer watermark embedding strategies and standardized metadata layouts, and (iv) deployment and evaluation on lower-cost execution environments while preserving independent verification guarantees.
+
+% ======================================================================
+% References (IEEE-style)
+% ======================================================================
+\begin{thebibliography}{99}
+
+\bibitem{Linn2025VC}
+Htet Paing Linn, A. Myat, Hpone Khant Naing, Htet Myet Zaw, San Myat Min, Chit Ko Ko Aung, Aye Chan Mon, ``Blockchain-Enabled Verifiable Credentials and Skill Endorsements in an Academic-to-Career Platform,'' \emph{2025 6th International Conference on Advanced Information Technologies (ICAIT)}, 2025. doi: 10.1109/ICAIT68809.2025.11236750. [Online]. Available: \url{https://doi.org/10.1109/ICAIT68809.2025.11236750}
+
+\bibitem{Kawsar2025Academic}
+Omkar Dalvi, Harsh Javkar, Khan Mohd. Zaid, Mrs. Madhuri Gedam, ``Blockcert: Blockchain Based Document Verification System,'' \emph{International Research Journal on Advanced Engineering Hub (IRJAEH)}, 2025. doi: 10.47392/irjaeh.2025.0250. [Online]. Available: \url{https://doi.org/10.47392/irjaeh.2025.0250}
+
+\bibitem{Khawaja2024Identity}
+Suman Kr. Singh, Deeksha Satish, Aayush Goyal, Aditya Kr. Thakur, Ankit Kr. Gope, ``Certificate Verification using Blockchain Technology,'' \emph{International Journal of Scientific Research in Engineering and Management}, 2025. doi: 10.55041/ijsrem55468. [Online]. Available: \url{https://doi.org/10.55041/ijsrem55468}
+
+\bibitem{Duhan2023DigiCert}
+M. Chowdhury, Asaduzzaman, ``A Blockchain-Based Decentralized Document Authentication System for Multiple Organizations,'' \emph{2022 IEEE International Women in Engineering (WIE) Conference on Electrical and Computer Engineering (WIECON-ECE)}, 2022. doi: 10.1109/WIECON-ECE57977.2022.10151411. [Online]. Available: \url{https://doi.org/10.1109/WIECON-ECE57977.2022.10151411}
+
+\bibitem{Nagarajan2023EDR}
+Lasya Mattaparthy, Vijaya Lakshmi S, ``Online Document Verification using Blockchain Technology,'' \emph{International Journal For Multidisciplinary Research}, 2025. doi: 10.36948/ijfmr.2025.v07i03.46084. [Online]. Available: \url{https://doi.org/10.36948/ijfmr.2025.v07i03.46084}
+
+\bibitem{Dalvi2025BlockchainAttacks}
+Shaik Arshiya Sultana, Rupa Chiramdasu, R. P. Malleswari, T. Gadekallu, ``IPFS-Blockchain Smart Contracts Based Conceptual Framework to Reduce Certificate Frauds in the Academic Field,'' \emph{Inf.}, 2023. doi: 10.3390/info14080446. [Online]. Available: \url{https://doi.org/10.3390/info14080446}
+
+\bibitem{Bharadhwaj2024SmartCert}
+M. S. Sowmya, K. Varun, G. Aravind, ``Decentralized Application for Digital Certification,'' \emph{International Journal of Trend in Scientific Research and Development}, 2018. doi: 10.31142/ijtsrd14430. [Online]. Available: \url{https://doi.org/10.31142/ijtsrd14430}
+
+\bibitem{Mohamed2025Credential}
+Sanchit Kadwe, Shilpa Laddha, Yash Patil, Yukrant Patle, A. Ghule, ``EduDocs: Document Verification using Blockchain,'' \emph{2024 IEEE International Conference on Blockchain and Distributed Systems Security (ICBDS)}, 2024. doi: 10.1109/ICBDS61829.2024.10837395. [Online]. Available: \url{https://doi.org/10.1109/ICBDS61829.2024.10837395}
+
+\bibitem{Blockcerts2022}
+Effel Zefannya Shuban, Krisna Wira Indrawan, I. S. Edbert, ``Blockchain Implementation to Ensure the Authenticity and Integrity of Graduation and Diploma Certificates,'' \emph{2024 International Conference on Artificial Intelligence, Blockchain, Cloud Computing, and Data Analytics (ICoABCD)}, 2024. doi: 10.1109/ICoABCD63526.2024.10704330. [Online]. Available: \url{https://doi.org/10.1109/ICoABCD63526.2024.10704330}
+
+\bibitem{Nku2024OnChain}
+Gabriel Fernández-Blanco, Iván Froiz-Míguez, Paula Fraga-Lamas, T. Fernández-Caramés, ``A Blockchain Based System for Preventing Academic Forgery: Design and Practical Evaluation for CPU-Based and Low-Power Computers,'' \emph{2024 6th International Conference on Blockchain Computing and Applications (BCCA)}, 2024. doi: 10.1109/BCCA62388.2024.10844456. [Online]. Available: \url{https://doi.org/10.1109/BCCA62388.2024.10844456}
+
+\bibitem{Nakamoto2008}
+S.~Nakamoto, ``Bitcoin: A Peer-to-Peer Electronic Cash System,'' 2008. [Online]. Available: \url{https://bitcoin.org/bitcoin.pdf}. Accessed: Feb.~4,~2026.
+
+\bibitem{Buterin2014}
+V.~Buterin, ``Ethereum: A Next-Generation Smart Contract and Decentralized Application Platform,'' 2014. [Online]. Available: \url{https://ethereum.org/content/whitepaper/whitepaper-pdf/Ethereum_Whitepaper_-_Buterin_2014.pdf}. Accessed: Feb.~4,~2026.
+
+\bibitem{WoodYellowPaper}
+G.~Wood, ``Ethereum: A Secure Decentralised Generalised Transaction Ledger (Yellow Paper),'' [Online]. Available: \url{https://ethereum.github.io/yellowpaper/paper.pdf}. Accessed: Feb.~4,~2026.
+
+\bibitem{OpenTimestamps}
+OpenTimestamps, ``OpenTimestamps: Provable Timestamps,'' [Online]. Available: \url{https://opentimestamps.org/}. Accessed: Feb.~4,~2026.
+
+\bibitem{PoE}
+Proof of Existence, ``Proof of Existence Documentation,'' [Online]. Available: \url{https://docs.proofofexistence.com/}. Accessed: Feb.~4,~2026.
+
+\bibitem{MetaMaskProvider}
+MetaMask, ``Ethereum Provider API (Wallet API),'' [Online]. Available: \url{https://docs.metamask.io/wallet/reference/provider-api/}. Accessed: Feb.~4,~2026.
+
+\bibitem{EIP1193}
+EIP-1193, ``Ethereum Provider JavaScript API,'' [Online]. Available: \url{https://ethereum-magicians.org/t/eip-1193-ethereum-provider-javascript-api/640}. Accessed: Feb.~4,~2026.
+
+\bibitem{EthersDocs}
+ethers.js, ``Documentation,'' [Online]. Available: \url{https://docs.ethers.org/}. Accessed: Feb.~4,~2026.
+
+\bibitem{ISO32000}
+ISO, ``ISO 32000-2: Document management --- Portable document format --- Part 2: PDF 2.0,'' [Online]. Available: \url{https://www.iso.org/standard/63534.html}. Accessed: Feb.~4,~2026.
+
+\bibitem{PDFAssociationCheatSheet}
+PDF Association, ``PDF Basics Cheat Sheet (ISO 32000-2:2020),'' 2023. [Online]. Available: \url{https://pdfa.org/wp-content/uploads/2023/08/PDF-Basics-CheatSheet.pdf}. Accessed: Feb.~4,~2026.
+
+\bibitem{WatermarkingSurvey}
+W.~Wana \emph{et al.}, ``A Comprehensive Survey on Robust Image Watermarking,'' 2022. [Online]. Available: \url{https://pure.port.ac.uk/ws/portalfiles/portal/50956558/Survey_on_Watermarking_pp.pdf}. Accessed: Feb.~4,~2026.
+
+\bibitem{Kleinaki2018}
+A.~S.~Kleinaki, M.~Mylonas, I.~Anagnostopoulos, and P.~Kalokairas, ``A Blockchain-Based Notarization Service for Biomedical Knowledge Retrieval,'' \emph{Computational and Structural Biotechnology Journal}, 2018. [Online]. Available: \url{https://www.sciencedirect.com/science/article/pii/S2001037018300400}. Accessed: Feb.~4,~2026.
+
+\bibitem{Menezes2023}
+L.~D.~Menezes \emph{et al.}, ``Blockchain and smart contract architecture for notaries,'' 2023. [Online]. Available: \url{https://pmc.ncbi.nlm.nih.gov/articles/PMC9961299/}. Accessed: Feb.~4,~2026.
+
+\bibitem{Szalachowski2018}
+P.~Szalachowski, S.~Bunz, and A.~Perrig, ``Towards More Reliable Bitcoin Timestamps,'' \emph{arXiv preprint} arXiv:1803.09028, 2018. [Online]. Available: \url{https://arxiv.org/pdf/1803.09028}. Accessed: Feb.~4,~2026.
+
+\bibitem{Brinzea2025}
+A.~Brînzea \emph{et al.}, ``Standard-Compliant Blockchain Anchoring for Timestamping Applications,'' \emph{Applied Sciences}, 2025. [Online]. Available: \url{https://www.mdpi.com/2076-3417/15/23/12722}. Accessed: Feb.~4,~2026.
+
+\bibitem{SolidityCustomErrors}
+Solidity Team, ``Custom Errors in Solidity,'' 2021. [Online]. Available: \url{https://www.soliditylang.org/blog/2021/04/21/custom-errors/}. Accessed: Feb.~4,~2026.
+
+\bibitem{EIP2200}
+EIP-2200, ``Structured Definitions for Net Gas Metering,'' 2019. [Online]. Available: \url{https://eips.ethereum.org/EIPS/eip-2200}. Accessed: Feb.~4,~2026.
+
+\bibitem{EIP2929}
+EIP-2929, ``Gas cost increases for state access opcodes,'' 2020. [Online]. Available: \url{https://github.com/ethereum/EIPs/blob/master/EIPS/eip-2929.md}. Accessed: Feb.~4,~2026.
+
+
+
+\bibitem{EtherscanGasTracker}
+Etherscan, ``Ethereum Gas Tracker,'' 2026. [Online]. Available: \url{https://etherscan.io/gastracker}. Accessed: Feb.~16,~2026.
+
+\bibitem{YChartsGasPrice}
+YCharts, ``Ethereum Average Gas Price (Daily),'' 2026. [Online]. Available: \url{https://ycharts.com/indicators/ethereum_average_gas_price}. Accessed: Feb.~16,~2026.
+
+\bibitem{DocumentSignerRepo}
+P.~Ribarski and A.~Avramovski, ``Document Signer (source code and paper),'' GitHub repository, 2026. [Online]. Available: \url{https://github.com/pancer/document-signer}. Accessed: Feb.~16,~2026.
+
+\end{thebibliography}
+
+\end{document}
